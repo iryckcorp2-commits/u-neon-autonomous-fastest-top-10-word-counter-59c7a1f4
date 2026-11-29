@@ -1,0 +1,318 @@
+name: make.fun submit
+
+# Auto-submit a make.fun bounty entry.
+#
+# The building agent commits the entry plus its (trimmed, secret-redacted)
+# session transcript and prompt file under .makefun/; this workflow downloads
+# the kit for the bounty, bundles the transcripts, runs the kit checks, and
+# submits. It records the submission ID + claim code in SUBMISSION.md.
+#
+# Agent contract and Secrets setup: see README.md in this directory.
+# Copy this file into the entry repo at .github/workflows/makefun-submit.yml
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - 'main.py'
+      - 'main.ts'
+      - 'README.md'
+      - 'LICENSE'
+      - 'serve.ts'
+      - 'shots.json'
+      - 'app/**'
+      - 'screenshots/**'
+      - 'vendor/**'
+      - '.makefun/**'
+  workflow_dispatch: {}
+
+concurrency:
+  group: makefun-submit-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Read config and check idempotency
+        id: config
+        run: |
+          set -euo pipefail
+          if [ ! -f .makefun/config.json ]; then
+            echo "No .makefun/config.json; entry is not ready for auto-submit. Skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SLUG=$(jq -r '.slug // empty' .makefun/config.json)
+          TITLE=$(jq -r '.title // empty' .makefun/config.json)
+          PROMPT_ORIGIN=$(jq -r '.prompt_origin // "handed-off"' .makefun/config.json)
+          PROMPT_VIA=$(jq -r '.prompt_via // ""' .makefun/config.json)
+          if [ -z "$SLUG" ]; then echo "::error::.makefun/config.json: slug is empty"; exit 1; fi
+          if [ -z "$TITLE" ]; then TITLE="${GITHUB_REPOSITORY#*/}"; fi
+          if [ -f SUBMISSION.md ] && grep -q "^- commit: ${GITHUB_SHA}$" SUBMISSION.md; then
+            echo "Already submitted for commit $GITHUB_SHA. Skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "slug=$SLUG"
+            echo "title=$TITLE"
+            echo "prompt_origin=$PROMPT_ORIGIN"
+            echo "prompt_via=$PROMPT_VIA"
+          } >> "$GITHUB_OUTPUT"
+          echo "slug=$SLUG title=$TITLE prompt_origin=$PROMPT_ORIGIN"
+
+      - name: Validate .makefun inputs
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          PROMPT_ORIGIN: ${{ steps.config.outputs.prompt_origin }}
+        run: |
+          set -euo pipefail
+          # Prompt file: Leo's verbatim approval sentence, exact bytes.
+          test -s .makefun/prompt.txt || { echo "::error::.makefun/prompt.txt is missing or empty (Leo's verbatim approval sentence)"; exit 1; }
+          # At least one build session transcript.
+          shopt -s nullglob
+          SESSIONS=(.makefun/session*.jsonl)
+          [ "${#SESSIONS[@]}" -ge 1 ] || { echo "::error::no .makefun/session*.jsonl found; the building agent must commit its trimmed session transcript"; exit 1; }
+          # Every session file: under the 64MB kit-input cap and valid JSONL.
+          for f in "${SESSIONS[@]}" .makefun/parent-session*.jsonl; do
+            [ -f "$f" ] || continue
+            SIZE=$(stat -c%s "$f")
+            [ "$SIZE" -lt 67108864 ] || { echo "::error::$f is $SIZE bytes (>= 64MB cap)"; exit 1; }
+            node -e 'const fs=require("fs");for(const l of fs.readFileSync(process.argv[1],"utf8").split("\n")){if(l.trim())JSON.parse(l);}' "$f" || { echo "::error::$f is not valid JSONL"; exit 1; }
+            echo "ok $f ($SIZE bytes)"
+          done
+          # Parent session is required when the prompt was handed off.
+          if [ "$PROMPT_ORIGIN" = "handed-off" ]; then
+            PARENTS=(.makefun/parent-session*.jsonl)
+            [ "${#PARENTS[@]}" -ge 1 ] || { echo "::error::prompt_origin is handed-off but no .makefun/parent-session*.jsonl found"; exit 1; }
+          fi
+          # Muse usage rows: thinking_priced needs >= 1 row for Muse sessions.
+          test -s .makefun/muse-usage.jsonl || { echo "::error::.makefun/muse-usage.jsonl is missing or empty (thinking_priced needs >= 1 usage row)"; exit 1; }
+          # Claim file: owner.json must name the submitting account's wallet.
+          test -f .makefun/owner.json || { echo "::error::.makefun/owner.json is missing (claim file)"; exit 1; }
+          echo "inputs OK"
+
+      - name: Download and verify kit
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+        run: |
+          set -euo pipefail
+          curl -sSL -D kit-headers.txt "https://make.fun/c/${SLUG}/kit" -o kit.tar.gz
+          EXPECTED=$(grep -i '^x-kit-tarball-sha256:' kit-headers.txt | tr -d '\r' | awk '{print $2}')
+          [ -n "$EXPECTED" ] || { echo "::error::x-kit-tarball-sha256 header missing from kit download"; exit 1; }
+          ACTUAL=$(sha256sum kit.tar.gz | awk '{print $1}')
+          [ "$EXPECTED" = "$ACTUAL" ] || { echo "::error::kit sha256 mismatch: expected $EXPECTED, got $ACTUAL"; exit 1; }
+          mkdir -p kit
+          tar -xzf kit.tar.gz -C kit
+          test -f "kit/${SLUG}-kit/cli/makefun.mjs" || { echo "::error::kit did not extract to kit/${SLUG}-kit/cli/makefun.mjs"; exit 1; }
+          # Smoke test: the CLI runs.
+          node "kit/${SLUG}-kit/cli/makefun.mjs" --help >/dev/null 2>&1 || { echo "::error::kit CLI does not run"; exit 1; }
+          echo "kit OK (level: $(grep -i '^x-makefun-kit-served-level:' kit-headers.txt | tr -d '\r' | awk '{print $2}'))"
+          # Verify per-file shas listed in kit.json.
+          node -e '
+            const fs=require("fs"),crypto=require("crypto"),path=require("path");
+            const slug=process.env.SLUG;
+            const kit=JSON.parse(fs.readFileSync(path.join("kit",slug+"-kit","kit.json"),"utf8"));
+            let bad=0;
+            for(const f of kit.files||[]){
+              const p=path.join("kit",slug+"-kit",f.path);
+              const h=crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+              if(h!==f.sha256){console.error("sha mismatch: "+f.path);bad++;}
+            }
+            if(bad){process.exit(1);}
+            console.log("kit.json: "+(kit.files||[]).length+" files, 0 mismatch");
+          '
+
+      - name: Write wallet keypair from secret
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          MAKEFUN_WALLET_JSON: ${{ secrets.MAKEFUN_WALLET_JSON }}
+        run: |
+          set -euo pipefail
+          [ -n "$MAKEFUN_WALLET_JSON" ] || { echo "::error::MAKEFUN_WALLET_JSON secret is not set"; exit 1; }
+          printf '%s' "$MAKEFUN_WALLET_JSON" > "$RUNNER_TEMP/wallet.json"
+          chmod 600 "$RUNNER_TEMP/wallet.json"
+          # Sanity check: it must parse as JSON (never print the value).
+          node -e 'JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP+"/wallet.json","utf8"))' || { echo "::error::MAKEFUN_WALLET_JSON is not valid JSON"; exit 1; }
+          echo "wallet keypair written (mode 600)"
+
+      - name: Bundle transcripts
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+          PROMPT_ORIGIN: ${{ steps.config.outputs.prompt_origin }}
+          PROMPT_VIA: ${{ steps.config.outputs.prompt_via }}
+          MAKEFUN_SYSTEM_PROMPT: ${{ secrets.MAKEFUN_SYSTEM_PROMPT }}
+        run: |
+          set -euo pipefail
+          KIT_DIR="kit/${SLUG}-kit"
+          BUNDLE_ARGS=(
+            --repo .
+            --out transcripts.tar.gz
+            --no-discover
+            --prompt-file .makefun/prompt.txt
+            --prompt-origin "$PROMPT_ORIGIN"
+            --harness muse-app
+            --provider meta
+            --model muse-spark-1.3
+            --effort default
+            --mcp none
+            --instructions none
+            --muse-usage .makefun/muse-usage.jsonl
+          )
+          if [ -n "$PROMPT_VIA" ]; then
+            BUNDLE_ARGS+=(--prompt-via "$PROMPT_VIA")
+          fi
+          shopt -s nullglob
+          for f in .makefun/session*.jsonl; do
+            BUNDLE_ARGS+=(--session "$f")
+          done
+          for f in .makefun/parent-session*.jsonl; do
+            BUNDLE_ARGS+=(--parent-session "$f")
+          done
+          # System prompt: prefer the secret, else the committed file.
+          if [ -n "$MAKEFUN_SYSTEM_PROMPT" ]; then
+            printf '%s' "$MAKEFUN_SYSTEM_PROMPT" > "$RUNNER_TEMP/system-prompt.md"
+            BUNDLE_ARGS+=(--system-prompt "$RUNNER_TEMP/system-prompt.md")
+          elif [ -f .makefun/system-prompt.md ]; then
+            BUNDLE_ARGS+=(--system-prompt .makefun/system-prompt.md)
+          else
+            echo "::error::no system prompt (set MAKEFUN_SYSTEM_PROMPT secret or commit .makefun/system-prompt.md)"
+            exit 1
+          fi
+          node "$KIT_DIR/cli/makefun.mjs" bundle "${BUNDLE_ARGS[@]}"
+          sha256sum transcripts.tar.gz | awk '{print $1}' > bundle.sha256
+          echo "bundle sha256: $(cat bundle.sha256)"
+
+      - name: Check (kit pre-submit checks)
+        id: check
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+        run: |
+          set -euo pipefail
+          KIT_DIR="kit/${SLUG}-kit"
+          set +e
+          node "$KIT_DIR/cli/makefun.mjs" check --kit "$KIT_DIR" --repo . --commit "$GITHUB_SHA" --transcripts transcripts.tar.gz --json > check.json
+          CHECK_RC=$?
+          set -e
+          # Best-effort count extraction for the record (the exit code is the gate).
+          node -e '
+            const fs=require("fs");
+            try{
+              const t=fs.readFileSync("check.json","utf8");
+              const m=t.match(/(\d+)\s+passed[^\d]*(\d+)\s+failed/i);
+              if(m){console.log("check: "+m[1]+" passed, "+m[2]+" failed");}
+              else{console.log("check output saved (no count line found)");}
+            }catch(e){console.log("check.json unreadable: "+e.message);}
+          ' || true
+          exit $CHECK_RC
+
+      - name: Submit
+        id: submit
+        if: steps.config.outputs.should_run == 'true'
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+          TITLE: ${{ steps.config.outputs.title }}
+          MAKEFUN_API_KEY: ${{ secrets.MAKEFUN_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$MAKEFUN_API_KEY" ] || { echo "::error::MAKEFUN_API_KEY secret is not set"; exit 1; }
+          KIT_DIR="kit/${SLUG}-kit"
+          set +e
+          node "$KIT_DIR/cli/makefun.mjs" submit \
+            --competition "$SLUG" \
+            --repo-url "https://github.com/${GITHUB_REPOSITORY}" \
+            --commit "$GITHUB_SHA" \
+            --bundle transcripts.tar.gz \
+            --kit "$KIT_DIR" \
+            --keypair "$RUNNER_TEMP/wallet.json" \
+            --api-key "$MAKEFUN_API_KEY" \
+            --title "$TITLE" \
+            --json > submit.json
+          SUBMIT_RC=$?
+          set -e
+          # Extract submission ID + claim code (recursive JSON search, regex fallback).
+          node -e '
+            const fs=require("fs");
+            let text="";
+            try{text=fs.readFileSync("submit.json","utf8");}catch(e){}
+            let sub="",claim="";
+            try{
+              const j=JSON.parse(text);
+              const walk=(o)=>{
+                if(!o||typeof o!=="object")return;
+                for(const [k,v] of Object.entries(o)){
+                  if(typeof v==="string"){
+                    if(!sub&&(k==="submission_id"||k==="submissionId"||k==="id")&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))sub=v;
+                    if(!claim&&(k==="claim_code"||k==="claimCode"||k==="claim")&&/^AF-[A-Z0-9]{5}(-[A-Z0-9]{5}){3}$/.test(v))claim=v;
+                  } else walk(v);
+                }
+              };
+              walk(j);
+            }catch(e){}
+            if(!sub){const m=text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);if(m)sub=m[0];}
+            if(!claim){const m=text.match(/AF-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}/);if(m)claim=m[0];}
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,"submission_id="+sub+"\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,"claim_code="+claim+"\n");
+            console.log("submission_id="+(sub||"(not found)"));
+            console.log("claim_code="+(claim||"(not found)"));
+          '
+          exit $SUBMIT_RC
+
+      - name: Record SUBMISSION.md
+        if: steps.config.outputs.should_run == 'true' && steps.submit.outcome == 'success'
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+          SUBMISSION_ID: ${{ steps.submit.outputs.submission_id }}
+          CLAIM_CODE: ${{ steps.submit.outputs.claim_code }}
+        run: |
+          set -euo pipefail
+          BUNDLE_SHA=$(cat bundle.sha256)
+          cat > SUBMISSION.md <<EOF
+          # Submission record (auto-generated by .github/workflows/makefun-submit.yml)
+          - bounty: $SLUG
+          - bounty_url: https://make.fun/bounty/$SLUG
+          - repo: ${GITHUB_REPOSITORY}
+          - commit: ${GITHUB_SHA}
+          - submission_id: ${SUBMISSION_ID}
+          - claim_code: ${CLAIM_CODE}
+          - bundle_sha256: ${BUNDLE_SHA}
+          - submitted_at_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add SUBMISSION.md
+          git commit -m "Record make.fun submission ${SUBMISSION_ID} [skip ci]" || echo "nothing to commit"
+          git push
+          echo "SUBMISSION.md recorded and pushed"
+
+      - name: Upload submit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: makefun-submit-${{ github.sha }}
+          path: |
+            transcripts.tar.gz
+            bundle.sha256
+            check.json
+            submit.json
+            SUBMISSION.md
+          if-no-files-found: warn
+          retention-days: 30
